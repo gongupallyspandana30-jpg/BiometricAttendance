@@ -51,8 +51,9 @@ export async function api(path, options = {}) {
   });
 
   if (res.status === 401 && !path.includes("/api/auth/login")) {
+    const hadToken = Boolean(token);
     clearSession();
-    onUnauthorized();
+    if (hadToken) onUnauthorized();
     throw new Error("Session expired. Please sign in again.");
   }
 

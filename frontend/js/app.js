@@ -70,6 +70,8 @@ let sidebarCollapsed = false;
 let cleanupFns = [];
 let clockInterval = null;
 let notifOpen = false;
+let handlingUnauthorized = false;
+let isBootstrapping = true;
 
 const root = document.getElementById("app");
 
@@ -87,6 +89,7 @@ function showLogin() {
   if (clockInterval) { clearInterval(clockInterval); clockInterval = null; }
   currentUser = null;
   renderLoginPage(root, (user) => {
+    handlingUnauthorized = false;
     currentUser = user;
     const home = isStudentUser() ? "student_dashboard" : "dashboard";
     currentPage = home;
@@ -96,7 +99,11 @@ function showLogin() {
 }
 
 setUnauthorizedHandler(() => {
-  showToast("Session expired. Please log in again.", "warning");
+  if (handlingUnauthorized) return;
+  handlingUnauthorized = true;
+  if (!isBootstrapping) {
+    showToast("Session expired. Please log in again.", "warning");
+  }
   showLogin();
 });
 
@@ -310,19 +317,24 @@ async function navigate(pageId) {
 }
 
 async function bootstrap() {
+  isBootstrapping = true;
   const token = getToken();
   const storedUser = getStoredUser();
   if (!token) {
+    isBootstrapping = false;
     showLogin();
     return;
   }
   try {
     const { user } = await api("/api/auth/me");
+    handlingUnauthorized = false;
     currentUser = user || storedUser;
     renderShell();
     navigate(isStudentUser() ? "student_dashboard" : "dashboard");
   } catch {
     showLogin();
+  } finally {
+    isBootstrapping = false;
   }
 }
 

@@ -7,10 +7,12 @@ export class BiometricCamera {
     this.mode = "stopped"; // stopped | webcam
     this.detectTimer = null;
     this.detectInFlight = false;
+    this.disposed = false;
   }
 
   async startWebcam(deviceId = "") {
     this.stop();
+    this.disposed = false;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error("Webcam API (MediaDevices) is not available in this browser or requires localhost/HTTPS.");
     }
@@ -43,6 +45,13 @@ export class BiometricCamera {
       throw new Error(err.message || "Unable to access webcam.");
     }
 
+    if (this.disposed) {
+      if (this.stream) {
+        this.stream.getTracks().forEach((t) => t.stop());
+        this.stream = null;
+      }
+      return "stopped";
+    }
     this.video.srcObject = this.stream;
     this.video.style.display = "block";
     if (this.overlay) this.overlay.style.display = "block";
@@ -158,18 +167,18 @@ export class BiometricCamera {
   startDetectionLoop(detectFn, onResult, intervalMs = 750) {
     this.stopDetectionLoop();
     const tick = async () => {
-      if (this.mode !== "webcam" || this.detectInFlight) return;
+      if (this.disposed || this.mode !== "webcam" || this.detectInFlight) return;
       const frame = this.captureFrameDataURL(480);
       if (!frame) return;
       this.detectInFlight = true;
       try {
         const res = await detectFn(frame);
-        if (this.mode === "webcam") {
+        if (!this.disposed && this.mode === "webcam") {
           this.drawFaceBoxes(res);
           if (onResult) onResult(res);
         }
       } catch (err) {
-        if (this.mode === "webcam" && onResult) onResult(null, err);
+        if (!this.disposed && this.mode === "webcam" && onResult) onResult(null, err);
       } finally {
         this.detectInFlight = false;
       }
@@ -188,6 +197,7 @@ export class BiometricCamera {
   }
 
   stop() {
+    this.disposed = true;
     this.stopDetectionLoop();
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
