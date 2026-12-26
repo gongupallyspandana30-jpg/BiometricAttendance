@@ -406,6 +406,7 @@ input[type="range"] { accent-color: var(--blue); cursor: pointer; }
 }
 .auth-status.error { border-color: rgba(244, 95, 131, 0.36); background: #FFF2F5; color: var(--danger-dark); }
 .auth-status.success { border-color: rgba(22, 189, 133, 0.36); background: #EDFCF6; color: #0E8F63; }
+.auth-status svg { width: 18px; height: 18px; flex-shrink: 0; }
 .demo-creds-box {
   margin-top: 18px;
   padding: 12px 14px;

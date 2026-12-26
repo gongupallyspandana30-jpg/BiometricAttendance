@@ -5,6 +5,14 @@ import { ICONS, logoMarkSVG } from "../icons.js";
 export function renderLoginPage(root, onLoginSuccess) {
   let loginRole = "staff"; // staff | student
   let studentMode = "signin"; // signin | activate
+  let hideDefaultCreds = false;
+  fetch("/api/health").then((r) => r.json()).then((h) => {
+    if (h && h.environment === "production") {
+      hideDefaultCreds = true;
+      const box = root.querySelector(".demo-creds-box");
+      if (box) box.style.display = "none";
+    }
+  }).catch(() => {});
 
   function renderCard() {
     root.innerHTML = `
@@ -116,6 +124,7 @@ export function renderLoginPage(root, onLoginSuccess) {
                 <span>Security gateway ready · PBKDF2-HMAC-SHA256 active</span>
               </div>
 
+              ${!hideDefaultCreds ? `
               <div class="demo-creds-box">
                 <div style="font-weight:700;color:var(--cyan);margin-bottom:4px;">DEFAULT STAFF ACCOUNTS</div>
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -124,6 +133,7 @@ export function renderLoginPage(root, onLoginSuccess) {
                 </div>
                 <div style="margin-top:3px;">Staff: <code class="mono">staff</code> / <code class="mono">Staff@2026</code></div>
               </div>
+              ` : ""}
             ` : `
               <div style="margin-bottom:18px;">
                 <span class="badge badge-violet" style="margin-bottom:8px;">STUDENT SELF-SERVICE PORTAL</span>

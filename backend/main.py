@@ -28,6 +28,7 @@ from backend.biometrics import (
     verify_multi_frame_liveness,
 )
 from backend.config import (
+    APP_ENV,
     APP_NAME,
     APP_TAGLINE,
     APP_VERSION,
@@ -554,6 +555,7 @@ def health_check() -> dict[str, Any]:
         "app": APP_NAME,
         "tagline": APP_TAGLINE,
         "version": APP_VERSION,
+        "environment": APP_ENV,
         "database_connected": DB_PATH.exists(),
         "recognition_model": ms,
     }
