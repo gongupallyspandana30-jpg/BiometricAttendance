@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: face-matrix
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: face-matrix-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: FACE_MATRIX_ENV
+        value: production
+      - key: FACE_MATRIX_DATA_DIR
+        value: /data
+      - key: FACE_MATRIX_ADMIN_PASSWORD
+        sync: false
+      - key: FACE_MATRIX_STAFF_PASSWORD
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
