@@ -111,7 +111,7 @@ export function renderLoginPage(root, onLoginSuccess) {
                   </div>
                 </div>
                 <div class="login-row">
-                  <label class="checkbox"><input type="checkbox" id="remember-me" /><span>Remember me (14 days)</span></label>
+                  <label class="checkbox"><input type="checkbox" id="remember-me" checked /><span>Remember me (14 days)</span></label>
                   <a href="#" id="forgot-pw-link" style="font-weight:600;">Forgot password?</a>
                 </div>
                 <button type="submit" class="btn btn-primary btn-lg" id="login-submit-btn" style="width:100%;margin-top:4px;">
@@ -159,7 +159,7 @@ export function renderLoginPage(root, onLoginSuccess) {
                     </div>
                   </div>
                   <div class="login-row">
-                    <label class="checkbox"><input type="checkbox" id="remember-me" /><span>Remember me (14 days)</span></label>
+                    <label class="checkbox"><input type="checkbox" id="remember-me" checked /><span>Remember me (14 days)</span></label>
                     <a href="#" id="st-mode-toggle" style="font-weight:600;">First time? Set password</a>
                   </div>
                   <button type="submit" class="btn btn-primary btn-lg" id="login-submit-btn" style="width:100%;margin-top:4px;">
@@ -181,7 +181,7 @@ export function renderLoginPage(root, onLoginSuccess) {
                     <input id="act-pw" class="input" type="password" minlength="6" placeholder="Choose a secure password" required />
                   </div>
                   <div class="login-row">
-                    <label class="checkbox"><input type="checkbox" id="act-remember" /><span>Remember me (14 days)</span></label>
+                    <label class="checkbox"><input type="checkbox" id="act-remember" checked /><span>Remember me (14 days)</span></label>
                     <a href="#" id="st-mode-toggle" style="font-weight:600;">Already set? Sign in</a>
                   </div>
                   <button type="submit" class="btn btn-success btn-lg" id="act-submit-btn" style="width:100%;margin-top:4px;">
