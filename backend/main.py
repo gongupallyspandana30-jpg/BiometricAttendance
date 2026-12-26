@@ -1281,21 +1281,21 @@ def reenroll_student_face(
         l2_threshold = float(settings.get("l2_threshold", DEFAULT_L2_THRESHOLD))
         fused = fuse_embeddings([p["embedding"] for p in processed_samples])
 
-        # Check duplicate face against OTHER students only
+        # Check duplicate face against OTHER students only (stricter margin avoids false blocks)
         other_students, other_matrix = _load_gallery(conn, exclude_student_id=student_id)
         if other_students:
             dup_check = match_embedding(
                 fused,
                 other_students,
                 other_matrix,
-                threshold=max(threshold + 0.08, 0.50),
-                l2_threshold=min(l2_threshold, 1.00),
+                threshold=max(threshold + 0.18, 0.65),
+                l2_threshold=min(l2_threshold, 0.84),
             )
             if dup_check["matched"] and dup_check.get("student"):
                 other = dup_check["student"]
                 raise HTTPException(
                     status_code=409,
-                    detail=f"This face matches another enrolled student: {other['full_name']} ({other['roll_number']}).",
+                    detail=f"This face matches another enrolled student: {other['full_name']} ({other['roll_number']}) [cosine={dup_check['similarity']:.2f}, L2={dup_check['l2_distance']:.2f}].",
                 )
 
         now = utc_now_iso()
@@ -2478,21 +2478,21 @@ def student_portal_enroll_face(payload: StudentSelfEnrollRequest, user: dict[str
         require_approval = bool(settings.get("require_enrollment_approval", False))
         fused = fuse_embeddings([p["embedding"] for p in processed_samples])
 
-        # Prevent duplicate face enrollment under a different student ID
+        # Prevent duplicate face enrollment under a different student ID (stricter margin avoids false blocks)
         other_students, other_matrix = _load_gallery(conn, exclude_student_id=sid)
         if other_students:
             dup_check = match_embedding(
                 fused,
                 other_students,
                 other_matrix,
-                threshold=max(threshold + 0.08, 0.50),
-                l2_threshold=min(l2_threshold, 1.00),
+                threshold=max(threshold + 0.18, 0.65),
+                l2_threshold=min(l2_threshold, 0.84),
             )
             if dup_check["matched"] and dup_check.get("student"):
                 other = dup_check["student"]
                 raise HTTPException(
                     status_code=409,
-                    detail=f"This face already matches another enrolled student ({other['roll_number']}). Contact an administrator.",
+                    detail=f"This face already matches another enrolled student ({other['roll_number']}) [cosine={dup_check['similarity']:.2f}, L2={dup_check['l2_distance']:.2f}]. Contact an administrator.",
                 )
 
         now = utc_now_iso()

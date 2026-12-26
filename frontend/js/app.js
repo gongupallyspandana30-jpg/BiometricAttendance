@@ -338,4 +338,11 @@ async function bootstrap() {
   }
 }
 
+// Keep tabs in sync if another tab switches account (Admin <-> Student) or logs out
+window.addEventListener("storage", (e) => {
+  if (e.key === "fm_session_token" || e.key === "fm_user") {
+    bootstrap();
+  }
+});
+
 bootstrap();
