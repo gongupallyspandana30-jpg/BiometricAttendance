@@ -8,6 +8,14 @@ MODELS_DIR = BASE_DIR / "models"
 FRONTEND_DIR = BASE_DIR / "frontend"
 DB_PATH = Path(os.getenv("FACE_MATRIX_DB_PATH", str(DATA_DIR / "face_matrix.db")))
 
+# Optional PostgreSQL connection string (e.g., Neon / Supabase / Render Postgres).
+# When unset, FACE MATRIX uses local SQLite at DB_PATH.
+_raw_db_url = os.getenv("DATABASE_URL", "").strip()
+if _raw_db_url.startswith("postgres://"):
+    _raw_db_url = "postgresql://" + _raw_db_url[len("postgres://"):]
+DATABASE_URL = _raw_db_url
+IS_POSTGRES = bool(DATABASE_URL and DATABASE_URL.startswith("postgresql://"))
+
 APP_ENV = os.getenv("FACE_MATRIX_ENV", "development").strip().lower()
 IS_PRODUCTION = APP_ENV == "production"
 

@@ -40,11 +40,12 @@ from backend.config import (
     DEPT_SHORT,
     EMBEDDING_DIM,
     FRONTEND_DIR,
+    IS_POSTGRES,
     RECOGNITION_MODEL_NAME,
     get_allowed_origins,
     get_wifi_env_config,
 )
-from backend.database import db_session, get_settings, init_db, log_audit
+from backend.database import check_db_connected, db_session, get_database_backend, get_settings, init_db, log_audit
 from backend.matrix_engine import execute_operation
 from backend.security import (
     generate_reset_code,
@@ -556,7 +557,8 @@ def health_check() -> dict[str, Any]:
         "tagline": APP_TAGLINE,
         "version": APP_VERSION,
         "environment": APP_ENV,
-        "database_connected": DB_PATH.exists(),
+        "database_backend": get_database_backend(),
+        "database_connected": check_db_connected(),
         "recognition_model": ms,
     }
 
@@ -1557,10 +1559,13 @@ def get_live_attendance(user: dict[str, Any] = Depends(get_current_user)) -> dic
                       a.method, a.confidence, a.l2_distance, a.matrix_op_note
                FROM students s
                LEFT JOIN (
-                   SELECT * FROM attendance_records
-                   WHERE attendance_date = ?
-                   GROUP BY student_id
-                   HAVING id = MAX(id)
+                   SELECT ar.* FROM attendance_records ar
+                   INNER JOIN (
+                       SELECT student_id, MAX(id) AS max_id
+                       FROM attendance_records
+                       WHERE attendance_date = ?
+                       GROUP BY student_id
+                   ) latest ON latest.max_id = ar.id
                ) a ON a.student_id = s.id
                ORDER BY s.roll_number ASC""",
             (today_str,),
@@ -2160,6 +2165,24 @@ def delete_user(target_user_id: int, user: dict[str, Any] = Depends(get_current_
 @app.get("/api/admin/backup")
 def download_db_backup(user: dict[str, Any] = Depends(get_current_user)) -> Response:
     _require_admin(user)
+    if IS_POSTGRES:
+        with db_session() as conn:
+            snapshot = {
+                "exported_at": utc_now_iso(),
+                "backend": "postgresql",
+                "tables": {},
+            }
+            for tbl in ("students", "biometric_templates", "attendance_records", "campus", "settings", "attendance_sessions", "audit_logs"):
+                rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                snapshot["tables"][tbl] = [dict(r) for r in rows]
+            data = json.dumps(snapshot, indent=2).encode("utf-8")
+            log_audit(conn, user["username"], "DB_BACKUP", "database", f"Downloaded JSON backup ({len(data)} bytes)")
+        filename = f"face_matrix_backup_{date.today().isoformat()}.json"
+        return Response(
+            content=data,
+            media_type="application/json",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
     if not DB_PATH.exists():
         raise HTTPException(status_code=404, detail="Database file not found.")
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:

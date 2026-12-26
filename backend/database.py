@@ -1,10 +1,20 @@
-"""SQLite database initialization, schema migration, and repository helpers."""
+"""Dual-engine Database Layer — PostgreSQL (`DATABASE_URL`) in production, SQLite locally.
+
+When `DATABASE_URL` is configured (e.g. Neon, Supabase, or Render Postgres), all accounts,
+students, enrolled 128-D SFace embeddings, thumbnails, campus coordinates, sessions, and
+attendance records persist permanently across container restarts and redeploys.
+When `DATABASE_URL` is unset, local SQLite at `DB_PATH` is used seamlessly.
+"""
+from __future__ import annotations
+
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from typing import Any, Iterator
 
 from backend.config import (
+    DATABASE_URL,
     DATA_DIR,
     DB_PATH,
     DEFAULT_GEOFENCE_RADIUS_M,
@@ -13,12 +23,168 @@ from backend.config import (
     DEFAULT_SETTINGS,
     FIXED_CAMPUS_LATITUDE,
     FIXED_CAMPUS_LONGITUDE,
+    IS_POSTGRES,
     RECOGNITION_MODEL_NAME,
 )
 from backend.security import utc_now_iso
 
+_SERIAL_ID_TABLES = frozenset({
+    "users",
+    "students",
+    "biometric_templates",
+    "attendance_records",
+    "recognition_logs",
+    "audit_logs",
+    "wifi_sessions",
+    "attendance_sessions",
+})
 
-def get_connection() -> sqlite3.Connection:
+_INSERT_TABLE_RE = re.compile(r"^\s*INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", re.IGNORECASE)
+_LIKE_RE = re.compile(r"\bLIKE\b", re.IGNORECASE)
+
+
+class _HybridRow:
+    """sqlite3.Row-compatible row supporting both row[0] and row['col'] plus dict(row)."""
+
+    __slots__ = ("_values", "_cols", "_index")
+
+    def __init__(self, values: tuple[Any, ...], cols: list[str]) -> None:
+        self._values = values
+        self._cols = cols
+        self._index = {c: i for i, c in enumerate(cols)}
+
+    def keys(self) -> list[str]:
+        return list(self._cols)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        idx = self._index.get(key)
+        return self._values[idx] if idx is not None else default
+
+    def __getitem__(self, key: int | slice | str) -> Any:
+        if isinstance(key, (int, slice)):
+            return self._values[key]
+        return self._values[self._index[key]]
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __contains__(self, item: object) -> bool:
+        return item in self._index or item in self._values
+
+    def __repr__(self) -> str:
+        return f"_HybridRow({dict(self)!r})"
+
+
+def _translate_sql_for_pg(sql: str) -> tuple[str, bool]:
+    """Translate SQLite-flavored SQL to PostgreSQL (`%s` placeholders, `ILIKE`, `RETURNING id`)."""
+    out: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif not in_quote and ch == "?":
+            out.append("%s")
+        elif not in_quote and ch == "%":
+            out.append("%%")
+        else:
+            out.append(ch)
+        i += 1
+    translated = "".join(out)
+    # Match SQLite's case-insensitive LIKE semantics
+    translated = _LIKE_RE.sub("ILIKE", translated)
+
+    wants_returning_id = False
+    m = _INSERT_TABLE_RE.match(translated)
+    if m and m.group(1).lower() in _SERIAL_ID_TABLES:
+        stripped = translated.rstrip().rstrip(";")
+        if "RETURNING" not in stripped.upper():
+            translated = f"{stripped} RETURNING id"
+            wants_returning_id = True
+    return translated, wants_returning_id
+
+
+class _PgCursorWrapper:
+    def __init__(self, cur: Any, cols: list[str] | None, lastrowid: int | None = None) -> None:
+        self._cur = cur
+        self._cols = cols or []
+        self.lastrowid = lastrowid
+        self.rowcount = getattr(cur, "rowcount", -1)
+
+    def fetchone(self) -> _HybridRow | None:
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        return _HybridRow(tuple(row), self._cols)
+
+    def fetchall(self) -> list[_HybridRow]:
+        rows = self._cur.fetchall()
+        return [_HybridRow(tuple(r), self._cols) for r in rows]
+
+
+class _PgCompatConnection:
+    """Thin psycopg v3 wrapper exposing the exact sqlite3.Connection API used by FACE MATRIX."""
+
+    def __init__(self, raw_conn: Any) -> None:
+        self._conn = raw_conn
+        self.is_postgres = True
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> _PgCursorWrapper:
+        pg_sql, wants_id = _translate_sql_for_pg(sql)
+        cur = self._conn.cursor()
+        if params:
+            cur.execute(pg_sql, tuple(params))
+        else:
+            cur.execute(pg_sql)
+        if wants_id:
+            ret = cur.fetchone()
+            last_id = int(ret[0]) if ret and ret[0] is not None else None
+            return _PgCursorWrapper(cur, ["id"], lastrowid=last_id)
+        cols = [d.name for d in cur.description] if cur.description else []
+        return _PgCursorWrapper(cur, cols)
+
+    def executescript(self, script: str) -> None:
+        cur = self._conn.cursor()
+        for stmt in script.split(";"):
+            s = stmt.strip()
+            if s:
+                cur.execute(s)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def get_database_backend() -> str:
+    return "postgresql" if IS_POSTGRES else "sqlite"
+
+
+def get_connection() -> Any:
+    if IS_POSTGRES:
+        try:
+            import psycopg
+        except ImportError as exc:
+            raise RuntimeError(
+                "DATABASE_URL is set, but psycopg is not installed. Run: pip install 'psycopg[binary]>=3.2.0'"
+            ) from exc
+        raw = psycopg.connect(DATABASE_URL)
+        return _PgCompatConnection(raw)
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -28,7 +194,7 @@ def get_connection() -> sqlite3.Connection:
 
 
 @contextmanager
-def db_session() -> Iterator[sqlite3.Connection]:
+def db_session() -> Iterator[Any]:
     conn = get_connection()
     try:
         yield conn
@@ -40,215 +206,229 @@ def db_session() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+def check_db_connected() -> bool:
+    try:
+        with db_session() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True
+    except Exception:
+        return False
+
+
+def _column_exists(conn: Any, table: str, column: str) -> bool:
+    if IS_POSTGRES:
+        row = conn.execute(
+            """SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'public' AND table_name = ? AND column_name = ?""",
+            (table, column),
+        ).fetchone()
+        return row is not None
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return any(r["name"] == column for r in rows)
 
 
+_SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    full_name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'staff',
+    email TEXT,
+    student_id INTEGER,
+    password_hash TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    reset_code_hash TEXT,
+    reset_expires_at TEXT,
+    created_at TEXT NOT NULL,
+    last_login TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    remember_me INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS students (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    roll_number TEXT UNIQUE NOT NULL,
+    full_name TEXT NOT NULL,
+    department TEXT NOT NULL,
+    course TEXT NOT NULL,
+    academic_year TEXT NOT NULL,
+    section TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    consent_given INTEGER NOT NULL DEFAULT 0,
+    consent_timestamp TEXT,
+    alt_attendance_opt_in INTEGER NOT NULL DEFAULT 0,
+    enrollment_status TEXT NOT NULL DEFAULT 'Not Enrolled',
+    account_status TEXT NOT NULL DEFAULT 'Active',
+    enrollment_note TEXT,
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    thumbnail_b64 TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS biometric_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id INTEGER NOT NULL,
+    embedding_json TEXT NOT NULL,
+    pixel_preview_json TEXT,
+    quality_score REAL NOT NULL DEFAULT 0.0,
+    sample_index INTEGER NOT NULL DEFAULT 1,
+    embedding_dim INTEGER NOT NULL DEFAULT 128,
+    model_name TEXT NOT NULL DEFAULT 'sface_2021dec',
+    is_fused INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS attendance_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id INTEGER NOT NULL,
+    attendance_date TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    status TEXT NOT NULL,
+    method TEXT NOT NULL,
+    confidence REAL,
+    l2_distance REAL,
+    matrix_op_note TEXT,
+    marked_by TEXT,
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    session_id INTEGER,
+    verification_status TEXT,
+    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance_records(attendance_date);
+CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance_records(student_id);
+
+CREATE TABLE IF NOT EXISTS recognition_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id INTEGER,
+    timestamp TEXT NOT NULL,
+    matched INTEGER NOT NULL,
+    confidence REAL,
+    l2_distance REAL,
+    threshold_used REAL,
+    query_norm REAL,
+    calc_time_ms REAL,
+    source TEXT NOT NULL DEFAULT 'webcam',
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    matrix_summary_json TEXT,
+    wifi_status TEXT,
+    wifi_detail TEXT,
+    failure_reason TEXT,
+    geofence_status TEXT,
+    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT,
+    details TEXT,
+    timestamp TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wifi_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT UNIQUE NOT NULL,
+    username TEXT NOT NULL,
+    framed_ip_address TEXT NOT NULL,
+    nas_ip_address TEXT,
+    ssid TEXT,
+    ap_name TEXT,
+    acct_status TEXT NOT NULL DEFAULT 'Start',
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    stopped_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_wifi_username ON wifi_sessions(username);
+CREATE INDEX IF NOT EXISTS idx_wifi_ip ON wifi_sessions(framed_ip_address);
+
+CREATE TABLE IF NOT EXISTS attendance_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    department TEXT NOT NULL DEFAULT 'All Departments',
+    session_date TEXT NOT NULL,
+    start_time TEXT,
+    end_time TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS campus (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    campus_name TEXT NOT NULL,
+    latitude REAL NOT NULL,
+    longitude REAL NOT NULL,
+    radius_meters REAL NOT NULL DEFAULT 100.0,
+    max_gps_accuracy REAL NOT NULL DEFAULT 50.0,
+    location_timeout_sec INTEGER NOT NULL DEFAULT 15,
+    require_geofence INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS verification_challenges (
+    token_hash TEXT PRIMARY KEY,
+    student_id INTEGER NOT NULL,
+    distance_m REAL,
+    accuracy_m REAL,
+    geofence_status TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_vc_student ON verification_challenges(student_id);
+"""
+
+_POSTGRES_SCHEMA = re.sub(
+    r"\bREAL\b",
+    "DOUBLE PRECISION",
+    _SQLITE_SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"),
+)
+
+
 def init_db() -> None:
-    """Create all normalized tables and apply safe forward migrations."""
+    """Create all normalized tables and apply safe forward migrations on SQLite or PostgreSQL."""
     with db_session() as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                full_name TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'staff',
-                email TEXT,
-                student_id INTEGER,
-                password_hash TEXT NOT NULL,
-                password_salt TEXT NOT NULL,
-                reset_code_hash TEXT,
-                reset_expires_at TEXT,
-                created_at TEXT NOT NULL,
-                last_login TEXT
-            );
+        conn.executescript(_POSTGRES_SCHEMA if IS_POSTGRES else _SQLITE_SCHEMA)
 
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                remember_me INTEGER NOT NULL DEFAULT 0,
-                expires_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS students (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                roll_number TEXT UNIQUE NOT NULL,
-                full_name TEXT NOT NULL,
-                department TEXT NOT NULL,
-                course TEXT NOT NULL,
-                academic_year TEXT NOT NULL,
-                section TEXT NOT NULL,
-                email TEXT NOT NULL,
-                phone TEXT NOT NULL,
-                consent_given INTEGER NOT NULL DEFAULT 0,
-                consent_timestamp TEXT,
-                alt_attendance_opt_in INTEGER NOT NULL DEFAULT 0,
-                enrollment_status TEXT NOT NULL DEFAULT 'Not Enrolled',
-                account_status TEXT NOT NULL DEFAULT 'Active',
-                enrollment_note TEXT,
-                is_demo INTEGER NOT NULL DEFAULT 0,
-                thumbnail_b64 TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS biometric_templates (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                student_id INTEGER NOT NULL,
-                embedding_json TEXT NOT NULL,
-                pixel_preview_json TEXT,
-                quality_score REAL NOT NULL DEFAULT 0.0,
-                sample_index INTEGER NOT NULL DEFAULT 1,
-                embedding_dim INTEGER NOT NULL DEFAULT 128,
-                model_name TEXT NOT NULL DEFAULT 'sface_2021dec',
-                is_fused INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS attendance_records (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                student_id INTEGER NOT NULL,
-                attendance_date TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                status TEXT NOT NULL,
-                method TEXT NOT NULL,
-                confidence REAL,
-                l2_distance REAL,
-                matrix_op_note TEXT,
-                marked_by TEXT,
-                is_demo INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance_records(attendance_date);
-            CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance_records(student_id);
-
-            CREATE TABLE IF NOT EXISTS recognition_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                student_id INTEGER,
-                timestamp TEXT NOT NULL,
-                matched INTEGER NOT NULL,
-                confidence REAL,
-                l2_distance REAL,
-                threshold_used REAL,
-                query_norm REAL,
-                calc_time_ms REAL,
-                source TEXT NOT NULL DEFAULT 'webcam',
-                is_demo INTEGER NOT NULL DEFAULT 0,
-                matrix_summary_json TEXT,
-                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor TEXT NOT NULL,
-                action TEXT NOT NULL,
-                target TEXT,
-                details TEXT,
-                timestamp TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS wifi_sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT UNIQUE NOT NULL,
-                username TEXT NOT NULL,
-                framed_ip_address TEXT NOT NULL,
-                nas_ip_address TEXT,
-                ssid TEXT,
-                ap_name TEXT,
-                acct_status TEXT NOT NULL DEFAULT 'Start',
-                started_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                stopped_at TEXT
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_wifi_username ON wifi_sessions(username);
-            CREATE INDEX IF NOT EXISTS idx_wifi_ip ON wifi_sessions(framed_ip_address);
-
-            CREATE TABLE IF NOT EXISTS attendance_sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                department TEXT NOT NULL DEFAULT 'All Departments',
-                session_date TEXT NOT NULL,
-                start_time TEXT,
-                end_time TEXT,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_by TEXT,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS campus (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                campus_name TEXT NOT NULL,
-                latitude REAL NOT NULL,
-                longitude REAL NOT NULL,
-                radius_meters REAL NOT NULL DEFAULT 100.0,
-                max_gps_accuracy REAL NOT NULL DEFAULT 50.0,
-                location_timeout_sec INTEGER NOT NULL DEFAULT 15,
-                require_geofence INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS verification_challenges (
-                token_hash TEXT PRIMARY KEY,
-                student_id INTEGER NOT NULL,
-                distance_m REAL,
-                accuracy_m REAL,
-                geofence_status TEXT NOT NULL,
-                issued_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                used_at TEXT,
-                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_vc_student ON verification_challenges(student_id);
-            """
-        )
-
-        # Forward migrations for pre-existing databases created before SFace / Student Portal integration
-        if not _column_exists(conn, "users", "student_id"):
-            conn.execute("ALTER TABLE users ADD COLUMN student_id INTEGER")
-        if not _column_exists(conn, "biometric_templates", "model_name"):
-            conn.execute(
-                "ALTER TABLE biometric_templates ADD COLUMN model_name TEXT NOT NULL DEFAULT 'legacy_qr'"
-            )
-        if not _column_exists(conn, "biometric_templates", "is_fused"):
-            conn.execute(
-                "ALTER TABLE biometric_templates ADD COLUMN is_fused INTEGER NOT NULL DEFAULT 0"
-            )
-        if not _column_exists(conn, "students", "enrollment_status"):
-            conn.execute(
-                "ALTER TABLE students ADD COLUMN enrollment_status TEXT NOT NULL DEFAULT 'Not Enrolled'"
-            )
-        if not _column_exists(conn, "students", "account_status"):
-            conn.execute(
-                "ALTER TABLE students ADD COLUMN account_status TEXT NOT NULL DEFAULT 'Active'"
-            )
-        if not _column_exists(conn, "students", "enrollment_note"):
-            conn.execute("ALTER TABLE students ADD COLUMN enrollment_note TEXT")
-        if not _column_exists(conn, "recognition_logs", "wifi_status"):
-            conn.execute("ALTER TABLE recognition_logs ADD COLUMN wifi_status TEXT")
-        if not _column_exists(conn, "recognition_logs", "wifi_detail"):
-            conn.execute("ALTER TABLE recognition_logs ADD COLUMN wifi_detail TEXT")
-        if not _column_exists(conn, "recognition_logs", "failure_reason"):
-            conn.execute("ALTER TABLE recognition_logs ADD COLUMN failure_reason TEXT")
-        if not _column_exists(conn, "attendance_records", "session_id"):
-            conn.execute("ALTER TABLE attendance_records ADD COLUMN session_id INTEGER")
-        if not _column_exists(conn, "attendance_records", "verification_status"):
-            conn.execute("ALTER TABLE attendance_records ADD COLUMN verification_status TEXT")
-        if not _column_exists(conn, "recognition_logs", "geofence_status"):
-            conn.execute("ALTER TABLE recognition_logs ADD COLUMN geofence_status TEXT")
+        # Forward migrations for pre-existing databases
+        migrations = [
+            ("users", "student_id", "INTEGER"),
+            ("biometric_templates", "model_name", "TEXT NOT NULL DEFAULT 'legacy_qr'"),
+            ("biometric_templates", "is_fused", "INTEGER NOT NULL DEFAULT 0"),
+            ("students", "enrollment_status", "TEXT NOT NULL DEFAULT 'Not Enrolled'"),
+            ("students", "account_status", "TEXT NOT NULL DEFAULT 'Active'"),
+            ("students", "enrollment_note", "TEXT"),
+            ("recognition_logs", "wifi_status", "TEXT"),
+            ("recognition_logs", "wifi_detail", "TEXT"),
+            ("recognition_logs", "failure_reason", "TEXT"),
+            ("recognition_logs", "geofence_status", "TEXT"),
+            ("attendance_records", "session_id", "INTEGER"),
+            ("attendance_records", "verification_status", "TEXT"),
+        ]
+        for table, col, ddl in migrations:
+            if not _column_exists(conn, table, col):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
         # Sync existing students who already enrolled real SFace templates
         conn.execute(
@@ -262,12 +442,12 @@ def init_db() -> None:
         now = utc_now_iso()
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
-                "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (key) DO NOTHING",
                 (key, json.dumps(value), now),
             )
 
         # Seed the single fixed campus record ONLY if it does not yet exist.
-        # Existing admin-updated coordinates are NEVER overwritten on restart or by student requests.
         campus_row = conn.execute("SELECT id, latitude, longitude FROM campus WHERE id = 1").fetchone()
         inst_row = conn.execute("SELECT value_json FROM settings WHERE key = 'institution_name'").fetchone()
         campus_name = DEFAULT_SETTINGS["institution_name"]
@@ -294,7 +474,6 @@ def init_db() -> None:
                     now,
                 ),
             )
-            # Keep settings table synchronized for initial fixed seed
             for k, v in (
                 ("campus_latitude", FIXED_CAMPUS_LATITUDE),
                 ("campus_longitude", FIXED_CAMPUS_LONGITUDE),
@@ -305,7 +484,7 @@ def init_db() -> None:
             ):
                 conn.execute(
                     "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                    "ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at",
                     (k, json.dumps(v), now),
                 )
 
@@ -329,12 +508,13 @@ def init_db() -> None:
                 except (ValueError, TypeError):
                     pass
             conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('sface_migrated', ?, ?)",
+                "INSERT INTO settings (key, value_json, updated_at) VALUES ('sface_migrated', ?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at",
                 (json.dumps(RECOGNITION_MODEL_NAME), now),
             )
 
 
-def get_settings(conn: sqlite3.Connection) -> dict[str, Any]:
+def get_settings(conn: Any) -> dict[str, Any]:
     rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
     merged = dict(DEFAULT_SETTINGS)
     for row in rows:
@@ -345,7 +525,7 @@ def get_settings(conn: sqlite3.Connection) -> dict[str, Any]:
     return merged
 
 
-def log_audit(conn: sqlite3.Connection, actor: str, action: str, target: str = "", details: str = "") -> None:
+def log_audit(conn: Any, actor: str, action: str, target: str = "", details: str = "") -> None:
     conn.execute(
         "INSERT INTO audit_logs (actor, action, target, details, timestamp) VALUES (?, ?, ?, ?, ?)",
         (actor, action, target, details, utc_now_iso()),
