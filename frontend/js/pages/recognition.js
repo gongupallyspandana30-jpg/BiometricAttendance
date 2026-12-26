@@ -1,5 +1,5 @@
 // Real-Time Biometric Recognition Page (OpenCV YuNet + SFace — NO demo or simulation)
-import { api, escapeHtml, formatTime, showToast } from "../api.js";
+import { api, escapeHtml, formatTime, getToken, showToast } from "../api.js";
 import { BiometricCamera } from "../camera.js";
 import { ICONS } from "../icons.js";
 
@@ -286,7 +286,7 @@ export async function renderRecognition(container, navigate, registerCleanup) {
     scanBtn.disabled = true;
     try {
       setPipelineState("Extracting biometric features", "badge-cyan", "Running YuNet alignment + SFace 128-D extraction...");
-      const token = sessionStorage.getItem("fm_token") || localStorage.getItem("fm_token");
+      const token = getToken();
       const ctrl = new AbortController();
       const timeoutId = setTimeout(() => ctrl.abort(), recognitionTimeoutMs);
       let resp;
