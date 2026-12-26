@@ -338,11 +338,5 @@ async function bootstrap() {
   }
 }
 
-// Keep tabs in sync if another tab switches account (Admin <-> Student) or logs out
-window.addEventListener("storage", (e) => {
-  if (e.key === "fm_session_token" || e.key === "fm_user") {
-    bootstrap();
-  }
-});
-
+// Tab sessions are isolated in sessionStorage so Admin and Student tabs can stay open side by side.
 bootstrap();

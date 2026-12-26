@@ -137,7 +137,14 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict[s
         ).fetchone()
         if not row:
             raise HTTPException(status_code=401, detail="Invalid or expired session.")
-        if row["expires_at"] < now:
+        try:
+            exp_dt = datetime.fromisoformat(str(row["expires_at"]))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            is_expired = datetime.now(timezone.utc) > exp_dt
+        except ValueError:
+            is_expired = str(row["expires_at"]) < now
+        if is_expired:
             conn.execute("DELETE FROM sessions WHERE token_hash = ?", (t_hash,))
             raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
         return dict(row)

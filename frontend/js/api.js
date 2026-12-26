@@ -3,12 +3,13 @@ const TOKEN_KEY = "fm_session_token";
 const USER_KEY = "fm_user";
 
 export function getToken() {
-  return localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY) || "";
+  // Prioritize tab-isolated sessionStorage so Admin and Student tabs never overwrite each other.
+  return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || "";
 }
 
 export function getStoredUser() {
   try {
-    const raw = localStorage.getItem(USER_KEY) || sessionStorage.getItem(USER_KEY);
+    const raw = sessionStorage.getItem(USER_KEY) || localStorage.getItem(USER_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -16,17 +17,24 @@ export function getStoredUser() {
 }
 
 export function setSession(token, user, rememberMe = false) {
-  clearSession();
-  const store = rememberMe ? localStorage : sessionStorage;
-  store.setItem(TOKEN_KEY, token);
-  store.setItem(USER_KEY, JSON.stringify(user));
+  // Always save to this tab's sessionStorage so other open tabs stay unaffected.
+  sessionStorage.setItem(TOKEN_KEY, token);
+  sessionStorage.setItem(USER_KEY, JSON.stringify(user));
+  if (rememberMe) {
+    localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(USER_KEY, JSON.stringify(user));
+  }
 }
 
 export function clearSession() {
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(USER_KEY);
+  const tabToken = sessionStorage.getItem(TOKEN_KEY);
   sessionStorage.removeItem(TOKEN_KEY);
   sessionStorage.removeItem(USER_KEY);
+  // Only remove localStorage entry if it belongs to this tab (or no tab token was set)
+  if (!tabToken || localStorage.getItem(TOKEN_KEY) === tabToken) {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+  }
 }
 
 let onUnauthorized = () => {};
