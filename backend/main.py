@@ -46,7 +46,6 @@ from backend.config import (
     get_wifi_env_config,
 )
 from backend.database import check_db_connected, db_session, get_database_backend, get_settings, init_db, log_audit
-from backend.matrix_engine import execute_operation
 from backend.security import (
     generate_reset_code,
     generate_session_token,
@@ -273,13 +272,6 @@ class ManualAttendanceRequest(BaseModel):
     method: str = "Alternative ID (Consent)"
     attendance_date: str | None = None
     note: str = ""
-
-
-class MatrixCalcRequest(BaseModel):
-    operation: str
-    matrix_a: list[list[float]]
-    matrix_b: list[list[float]] | None = None
-    scalar: float = 2.0
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -1978,24 +1970,6 @@ def export_students_csv(user: dict[str, Any] = Depends(get_current_user)) -> Str
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=face_matrix_students.csv"},
     )
-
-
-# ---------------------------------------------------------------------------
-# Interactive Matrix Calculator
-# ---------------------------------------------------------------------------
-@app.post("/api/matrix/calculate")
-def matrix_calculate(payload: MatrixCalcRequest, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-    try:
-        return execute_operation(
-            operation=payload.operation,
-            matrix_a=payload.matrix_a,
-            matrix_b=payload.matrix_b,
-            scalar=payload.scalar,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Matrix calculation error: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
