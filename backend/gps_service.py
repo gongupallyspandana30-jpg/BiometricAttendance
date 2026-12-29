@@ -151,8 +151,8 @@ def update_campus_config(
         raise ValueError("Campus longitude must be between -180 and 180.")
     if not (10.0 <= float(radius_meters) <= 5000.0):
         raise ValueError("Geofence radius must be between 10 and 5000 metres.")
-    if not (5.0 <= float(max_gps_accuracy) <= 500.0):
-        raise ValueError("Maximum accepted GPS accuracy must be between 5 and 500 metres.")
+    if not (5.0 <= float(max_gps_accuracy) <= 5000.0):
+        raise ValueError("Maximum accepted GPS accuracy must be between 5 and 5000 metres.")
     if not (5 <= int(location_timeout_sec) <= 60):
         raise ValueError("Location timeout must be between 5 and 60 seconds.")
 

@@ -152,7 +152,8 @@ export async function renderSettings(container, navigate) {
                 </div>
                 <div class="field">
                   <label>Maximum Accepted GPS Accuracy (metres)</label>
-                  <input id="loc-acc" class="input mono" type="number" min="5" max="500" step="5" value="${campusCfg.max_gps_accuracy_m ?? 50}" ${!isAdmin ? "disabled" : ""} />
+                  <input id="loc-acc" class="input mono" type="number" min="5" max="5000" step="5" value="${campusCfg.max_gps_accuracy_m ?? 50}" ${!isAdmin ? "disabled" : ""} />
+                  <div class="text-dim" style="font-size:11px;margin-top:3px;">50 m for phones outdoors; 300–2000 m for indoors or Wi-Fi laptops (max 5000 m).</div>
                 </div>
                 <div class="field">
                   <label>Location Verification Timeout (seconds)</label>
