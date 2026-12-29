@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -182,8 +183,16 @@ def get_connection() -> Any:
             raise RuntimeError(
                 "DATABASE_URL is set, but psycopg is not installed. Run: pip install 'psycopg[binary]>=3.2.0'"
             ) from exc
-        raw = psycopg.connect(DATABASE_URL)
-        return _PgCompatConnection(raw)
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                raw = psycopg.connect(DATABASE_URL, connect_timeout=10)
+                return _PgCompatConnection(raw)
+            except Exception as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(f"Could not connect to PostgreSQL after 3 attempts: {last_err}") from last_err
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)

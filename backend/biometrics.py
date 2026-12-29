@@ -153,6 +153,9 @@ def decode_image_b64(data_url: str) -> tuple[np.ndarray, Image.Image, str]:
             f"Image resolution ({w}×{h}) is too low. Minimum required is {MIN_IMAGE_WIDTH}×{MIN_IMAGE_HEIGHT} px.",
             {"width": w, "height": h},
         )
+    # Cap huge phone photos to prevent OOM spikes on constrained cloud containers (512 MB RAM).
+    if max(w, h) > 1280:
+        pil_img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
 
     rgb = np.asarray(pil_img, dtype=np.uint8)
     bgr = rgb[:, :, ::-1].copy()
